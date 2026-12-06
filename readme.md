@@ -584,6 +584,8 @@ uptime 与虚拟化的采集：
 - 启动时先上传一次 `BasicInfoV1`（即使 WS 不可达也会上传），之后每
   `info_report_interval` 分钟由独立任务上传；失败时按 Go 语义去掉
   `kernel_version` / `cpu_physical_cores` 再试一次；
+- 断线重连成功后立即再上传一次 `BasicInfoV1`（60 秒冷却）：重连通常是
+  出口 IP 已变化的信号，让面板第一时间感知新 IP 并触发 DDNS；
 - 启动时先同步检查一次更新
   （`Updated` 映射为退出码 42），随后由 `agent-update::run_periodic` 每 6 小时检查。
 

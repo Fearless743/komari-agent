@@ -21,6 +21,13 @@ use crate::ws::{WsConnection, WsEvent, WsReceiver, WsSender, WsTransport};
 /// Heartbeat interval used by the Go agent.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Minimum spacing between basic-info uploads triggered by a reconnect.
+///
+/// A reconnect is the agent's best signal that the egress IP changed, but
+/// connection flapping must not turn into an upload storm (each upload runs
+/// the external IP lookups).
+pub const RECONNECT_UPLOAD_COOLDOWN: Duration = Duration::from_secs(60);
+
 /// Configuration for the report loop.
 #[derive(Clone, Debug)]
 pub struct ClientOptions {
@@ -138,6 +145,10 @@ impl AgentClient {
         let (disconnect_tx, mut disconnect_rx) = mpsc::channel::<u64>(4);
         let mut connection: Option<ActiveConnection> = None;
         let mut generation = 0u64;
+        // 首次连接前已在 run 开头上传过基础信息；此后每次（重）连都可能是
+        // 出口 IP 变化的信号，需要冷却后立即重传。
+        let mut ever_connected = false;
+        let mut last_reconnect_upload = tokio::time::Instant::now();
 
         loop {
             tokio::select! {
@@ -145,7 +156,22 @@ impl AgentClient {
                     if connection.is_none() {
                         generation = generation.wrapping_add(1);
                         match self.connect_with_retry(&disconnect_tx, generation).await {
-                            Some(active) => connection = Some(active),
+                            Some(active) => {
+                                connection = Some(active);
+                                if ever_connected
+                                    && last_reconnect_upload.elapsed()
+                                        > RECONNECT_UPLOAD_COOLDOWN
+                                {
+                                    last_reconnect_upload = tokio::time::Instant::now();
+                                    // 断线重连通常意味着出口 IP 已变化：立即重传
+                                    // 基础信息，让面板第一时间感知新 IP 并触发 DDNS。
+                                    tokio::spawn(upload_basic_info(
+                                        self.uploader.clone(),
+                                        self.provider.clone(),
+                                    ));
+                                }
+                                ever_connected = true;
+                            }
                             None => {
                                 error!("Max retries reached; stopping the v1 report loop");
                                 info_task.abort();
